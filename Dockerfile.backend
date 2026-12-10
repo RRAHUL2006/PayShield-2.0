@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+# Build context: the repository root (needs both cpp-engine/ and backend/).
+
+# ---- stage 1: build the C++ payment core ----
+FROM debian:bookworm-slim AS cpp-build
+RUN apt-get update && apt-get install -y --no-install-recommends g++ cmake make && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY cpp-engine/ ./cpp-engine/
+RUN cmake -S cpp-engine -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j2 \
+ && ./build/payshield-tests \
+ && install -D build/payment-core /out/payment-core
+
+# ---- stage 2: Python runtime ----
+FROM python:3.13-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PAYMENT_CORE_BIN=/usr/local/bin/payment-core
+RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 curl && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 10001 payshield
+WORKDIR /app
+COPY backend/requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=cpp-build /out/payment-core /usr/local/bin/payment-core
+COPY backend/ ./
+USER payshield
+EXPOSE 8000
+# The command is chosen by docker-compose (api, worker, beat, provider simulators, migrations).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

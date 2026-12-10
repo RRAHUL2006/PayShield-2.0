@@ -1,0 +1,8 @@
+**/node_modules
+**/__pycache__
+**/.pytest_cache
+**/dist
+**/build
+.git
+.env
+*.zip

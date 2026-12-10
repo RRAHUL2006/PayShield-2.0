@@ -1,0 +1,90 @@
+# PayShield 2.0 — full stack. Start with:  docker compose up --build
+# Secrets come from .env (copy .env.example first). Nothing secret is stored in this file.
+name: payshield
+
+x-backend: &backend
+  build: { context: ., dockerfile: Dockerfile.backend }
+  env_file: .env
+  environment: &backend-env
+    DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-payshield}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-payshield}
+    REDIS_URL: redis://redis:6379/0
+    PROVIDER_ALPHA_URL: http://provider-alpha:8100
+    PROVIDER_BETA_URL: http://provider-beta:8100
+    PROVIDER_GAMMA_URL: http://provider-gamma:8100
+  restart: unless-stopped
+  stop_grace_period: 60s            # lets in-flight provider calls and DB transactions finish before SIGKILL
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-payshield}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-payshield}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-payshield} -d ${POSTGRES_DB:-payshield}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    stop_grace_period: 60s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 3s, retries: 20 }
+    restart: unless-stopped
+
+  migrate:                                   # one-shot: apply Alembic migrations, then exit
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on: { postgres: { condition: service_healthy } }
+
+  provider-alpha: &provider
+    <<: *backend
+    command: ["uvicorn", "app.provider_simulator:app", "--host", "0.0.0.0", "--port", "8100"]
+    environment: { PROVIDER_ID: alpha, PROVIDER_NAME: Provider Alpha, SUCCESS_RATE: "98", BASE_LATENCY_MS: "250", COST_PAISE: "150" }
+    healthcheck: { test: ["CMD", "curl", "-fsS", "http://localhost:8100/health"], interval: 10s, timeout: 3s, retries: 10 }
+    stop_grace_period: 10s
+  provider-beta:
+    <<: *provider
+    environment: { PROVIDER_ID: beta, PROVIDER_NAME: Provider Beta, SUCCESS_RATE: "95", BASE_LATENCY_MS: "120", COST_PAISE: "110" }
+  provider-gamma:
+    <<: *provider
+    environment: { PROVIDER_ID: gamma, PROVIDER_NAME: Provider Gamma, SUCCESS_RATE: "90", BASE_LATENCY_MS: "180", COST_PAISE: "80" }
+
+  backend:
+    <<: *backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "50"]
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck: { test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"], interval: 10s, timeout: 5s, retries: 12, start_period: 20s }
+
+  worker:                                    # executes payments, refunds, webhooks, reconciliation
+    <<: *backend
+    command: ["celery", "-A", "app.workers.celery_app.celery", "worker", "--loglevel=INFO", "--concurrency=4"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  beat:                                      # the scheduler: outbox relay, webhook delivery, recovery, reconciliation (job locks prevent overlap)
+    <<: *backend
+    command: ["celery", "-A", "app.workers.celery_app.celery", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  frontend:
+    build: { context: ./frontend }
+    ports: ["5173:80"]
+    depends_on: [backend]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
